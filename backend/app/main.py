@@ -1,6 +1,7 @@
 import json
 import os
 import re
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -8,13 +9,25 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, EmailStr, field_validator
-from sqlalchemy import and_, delete, func, select, update
+from pydantic import BaseModel, field_validator
+from sqlalchemy import delete, func, select, update
 
 from .db import ENGINE, init_db, order_lines, orders, products
-from .rules import SHIPPING_FEE, SHIPPING_THRESHOLD, calc_shipping
+from .rules import calc_shipping
 
-app = FastAPI(title="Take Ownership API")
+SEED_PATH = Path(__file__).parent.parent.parent / "seed" / "seed-products.json"
+IMAGES_PATH = Path(__file__).parent.parent.parent / "seed" / "images"
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db_path = os.environ.get("TO_DB_PATH", "data/shop.db")
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    init_db()
+    yield
+
+
+app = FastAPI(title="Take Ownership API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -22,18 +35,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-SEED_PATH = Path(__file__).parent.parent.parent / "seed" / "seed-products.json"
-IMAGES_PATH = Path(__file__).parent.parent.parent / "seed" / "images"
-
-
-@app.on_event("startup")
-def startup():
-    # Ensure data directory exists
-    db_path = os.environ.get("TO_DB_PATH", "data/shop.db")
-    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    init_db()
-
 
 app.mount("/images", StaticFiles(directory=str(IMAGES_PATH)), name="images")
 
@@ -71,24 +72,19 @@ def list_products(
 
     result = [dict(r) for r in rows]
 
-    # Case-insensitive search with Python casefold (handles Vietnamese)
     if q:
         q_cf = q.casefold()
         result = [p for p in result if q_cf in p["name"].casefold()]
-
     if category:
         result = [p for p in result if p["category"] == category]
-
     if grade:
         result = [p for p in result if p["grade"] == grade]
-
     if min_battery is not None:
         result = [
             p for p in result
             if p["category"] != "phu-kien" and p["battery"] is not None and p["battery"] >= min_battery
         ]
 
-    # Sort
     if sort == "price_asc":
         result.sort(key=lambda p: p["price"])
     elif sort == "price_desc":
@@ -123,7 +119,6 @@ class ProductIn(BaseModel):
 
 @app.post("/api/products", status_code=201)
 def create_product(body: ProductIn):
-    # Determine new id
     with ENGINE.connect() as conn:
         rows = conn.execute(select(products.c.id)).scalars().all()
     nums = []
@@ -133,7 +128,6 @@ def create_product(body: ProductIn):
             nums.append(int(m.group(1)))
     next_num = max(nums, default=10) + 1
     new_id = f"d{next_num:02d}"
-
     data = body.model_dump()
     data["id"] = new_id
     with ENGINE.begin() as conn:
@@ -182,8 +176,6 @@ def cart_quote(body: CartQuoteIn):
     problems = []
     lines = []
     subtotal = 0
-
-    # Merge duplicate product_ids
     merged: dict[str, int] = {}
     for item in body.items:
         merged[item.product_id] = merged.get(item.product_id, 0) + item.quantity
@@ -265,7 +257,6 @@ def place_order(body: OrderIn):
     if not body.items:
         raise HTTPException(status_code=422, detail="Giỏ hàng trống")
 
-    # Merge duplicate product_ids
     merged: dict[str, int] = {}
     for item in body.items:
         merged[item.product_id] = merged.get(item.product_id, 0) + item.quantity
@@ -275,9 +266,7 @@ def place_order(body: OrderIn):
         subtotal = 0
 
         for pid, qty in merged.items():
-            row = conn.execute(
-                select(products).where(products.c.id == pid)
-            ).mappings().first()
+            row = conn.execute(select(products).where(products.c.id == pid)).mappings().first()
             if row is None:
                 raise HTTPException(status_code=409, detail=f"Sản phẩm {pid} không tồn tại")
             p = dict(row)
@@ -286,10 +275,7 @@ def place_order(body: OrderIn):
             if qty < 1:
                 raise HTTPException(status_code=422, detail="Số lượng phải ít nhất là 1")
             if qty > p["stock"]:
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"{p['name']}: chỉ còn {p['stock']} máy",
-                )
+                raise HTTPException(status_code=409, detail=f"{p['name']}: chỉ còn {p['stock']} máy")
             subtotal += p["price"] * qty
             lines_data.append({
                 "product_id": pid,
@@ -303,7 +289,6 @@ def place_order(body: OrderIn):
         now = datetime.now(timezone.utc)
         date_str = now.strftime("%y%m%d")
 
-        # Insert order
         result = conn.execute(
             orders.insert().values(
                 code="PLACEHOLDER",
@@ -322,7 +307,6 @@ def place_order(body: OrderIn):
         code = f"TO-{date_str}-{order_id:04d}"
         conn.execute(update(orders).where(orders.c.id == order_id).values(code=code))
 
-        # Insert order lines and lower stock
         for line in lines_data:
             conn.execute(order_lines.insert().values(order_id=order_id, **line))
             conn.execute(
@@ -369,7 +353,6 @@ def update_order_status(order_id: int, body: StatusIn):
         if order is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy đơn hàng")
 
-        # Restore stock when moving to Cancelled
         if body.status == "Cancelled" and order["status"] != "Cancelled":
             lines = conn.execute(
                 select(order_lines).where(order_lines.c.order_id == order_id)
@@ -389,7 +372,6 @@ def update_order_status(order_id: int, body: StatusIn):
 @app.get("/api/admin/overview")
 def admin_overview():
     with ENGINE.connect() as conn:
-        # Revenue: sum of non-cancelled orders total
         rev_row = conn.execute(
             select(func.coalesce(func.sum(orders.c.total), 0)).where(
                 orders.c.status != "Cancelled"
